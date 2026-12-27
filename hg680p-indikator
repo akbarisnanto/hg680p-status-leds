@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""hg680p-status-leds: enterprise-style status LEDs for the Fiberhome HG680P.
+
+Power LED shows server health (green/orange/red), LAN LED follows CPU load.
+Both blink irregularly and out of sync, like real server indicator lights.
+
+GPIO pins (Amlogic S905X): power 425/426, LAN 510/506.
+Each LED is dual-color: green (1,0), red (0,1), orange (1,1), off (0,0).
+The middle Wi-Fi LED cannot be controlled; it is wired to the RTL8189FS
+Wi-Fi chip and its driver exposes no LED control.
+"""
+import os
+import random
+import time
+
+GPIO = "/sys/class/gpio"
+POWER = (425, 426)
+LAN = (510, 506)
+MODES = {"green": (1, 0), "red": (0, 1), "orange": (1, 1), "off": (0, 0)}
+
+# Health thresholds. Warning first, then critical.
+WARN_MEM_AVAILABLE = 0.18   # fraction of RAM still available
+CRIT_MEM_AVAILABLE = 0.08
+WARN_SWAP_USED = 0.95       # fraction of swap in use
+CRIT_SWAP_USED = 0.99
+WARN_TEMP_C = 78
+CRIT_TEMP_C = 88
+WARN_LOAD = 5
+CRIT_LOAD = 10
+LAN_RED_CPU = 50            # LAN LED turns red at or above this CPU %
+
+
+def init(pin):
+    if not os.path.isdir(f"{GPIO}/gpio{pin}"):
+        open(f"{GPIO}/export", "w").write(str(pin))
+    open(f"{GPIO}/gpio{pin}/direction", "w").write("out")
+
+
+def set_led(pins, mode):
+    a, b = pins
+    va, vb = MODES[mode]
+    open(f"{GPIO}/gpio{a}/value", "w").write(str(va))
+    open(f"{GPIO}/gpio{b}/value", "w").write(str(vb))
+
+
+for pin in POWER + LAN:
+    init(pin)
+
+
+def carrier():
+    try:
+        return open("/sys/class/net/eth0/carrier").read().strip() == "1"
+    except Exception:
+        return False
+
+
+_prev = None
+_cpu_avg = 0
+
+
+def cpu_percent():
+    global _prev, _cpu_avg
+    vals = list(map(int, open("/proc/stat").readline().split()[1:]))
+    idle = vals[3] + vals[4]
+    total = sum(vals)
+    if _prev is None:
+        _prev = (idle, total)
+        return 0
+    d_idle = idle - _prev[0]
+    d_total = total - _prev[1]
+    _prev = (idle, total)
+    raw = 100 * (1 - d_idle / d_total) if d_total else 0
+    _cpu_avg = _cpu_avg * 0.7 + raw * 0.3
+    return _cpu_avg
+
+
+def health():
+    mem = {}
+    for line in open("/proc/meminfo"):
+        key, value = line.split(":")
+        mem[key] = int(value.split()[0])
+    available = mem.get("MemAvailable", 0) / mem.get("MemTotal", 1)
+    swap = 1 - (mem.get("SwapFree", 0) / mem["SwapTotal"]) if mem.get("SwapTotal") else 0
+    try:
+        temp = int(open("/sys/class/thermal/thermal_zone0/temp").read()) / 1000
+    except Exception:
+        temp = 0
+    load1 = float(open("/proc/loadavg").read().split()[0])
+    if (available < CRIT_MEM_AVAILABLE or swap > CRIT_SWAP_USED
+            or temp >= CRIT_TEMP_C or load1 >= CRIT_LOAD):
+        return "critical"
+    if (available < WARN_MEM_AVAILABLE or swap > WARN_SWAP_USED
+            or temp >= WARN_TEMP_C or load1 >= WARN_LOAD):
+        return "warning"
+    return "normal"
+
+
+def main():
+    last_health = 0
+    state = "normal"
+    # Separate blink schedules: power follows health, LAN follows CPU.
+    power_next = 0
+    power_on = True
+    lan_next = 0
+    lan_on = True
+    while True:
+        now = time.time()
+        if now - last_health > 5:
+            state = health()
+            last_health = now
+        if not carrier() or state == "critical":
+            power_color = "red"
+        elif state == "warning":
+            power_color = "orange"
+        else:
+            power_color = "green"
+        cpu = cpu_percent()
+        lan_color = "red" if cpu >= LAN_RED_CPU else "green"
+        # Power: slow irregular pulse, faster when warning or critical.
+        if now >= power_next:
+            power_on = not power_on
+            set_led(POWER, power_color if power_on else "off")
+            if state == "critical" or not carrier():
+                power_next = now + (random.uniform(0.08, 0.2) if power_on
+                                    else random.uniform(0.05, 0.15))
+            elif state == "warning":
+                power_next = now + (random.uniform(0.25, 0.5) if power_on
+                                    else random.uniform(0.1, 0.3))
+            else:
+                power_next = now + (random.uniform(0.5, 1.1) if power_on
+                                    else random.uniform(0.08, 0.25))
+        # LAN: activity pulse, denser as CPU load rises.
+        if now >= lan_next:
+            lan_on = not lan_on
+            set_led(LAN, lan_color if lan_on else "off")
+            if lan_on:
+                lan_next = now + 0.09 + min(cpu, 100) / 100 * 0.25
+            else:
+                lan_next = now + max(0.03, 0.38 - min(cpu, 100) / 100 * 0.35) \
+                    * random.uniform(0.5, 1.6)
+        time.sleep(0.02)
+
+
+if __name__ == "__main__":
+    main()
